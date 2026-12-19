@@ -54,6 +54,8 @@ Treat `allowHostedElsewhere` as a deliberate, separate confirmation. Never pass 
 - "Hosted elsewhere" means the host count is greater than the one host Tunnel Bar runs, so a dev box hosting alongside this Mac still counts.
 - The existing `delete_tunnel {id}` call still works for app-created tunnels.
 
+Tunnels deleted outside the app: `refresh` compares the new `devtunnel list` with the previous one under the same sign-in. For each tunnel that disappeared, it runs `devtunnel show`. Only a "Tunnel not found" result makes it stop that tunnel's connect/host and drop its settings, pins and port maps, the same cleanup `delete_tunnel` does. A failed or partial list, any other `show` error, or a change of account leaves settings untouched.
+
 ### Ports
 
 | Command | Args | Returns | Notes |

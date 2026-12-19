@@ -31,6 +31,7 @@ A macOS menu-bar and Windows tray app for managing [Microsoft Dev Tunnels](https
 - Shows each hosted port's public URL (open/copy) and Inspect link, and warns when nothing is listening locally.
 - Access control: private (your account) by default; **Make public…** adds anonymous access after confirmation; **Require sign-in** removes it.
 - Delete tunnels after inline confirmation. Tunnels hosted by another machine require a separate, deliberate override; hosting them here stays disabled.
+- Tunnels deleted elsewhere (e.g. `devtunnel delete`) drop off on the next refresh. Once `devtunnel show` confirms the tunnel is gone, Tunnel Bar also stops its local connect/host and removes its saved settings, stable ports and port maps.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/expose-dark.png">

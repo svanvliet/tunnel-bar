@@ -30,6 +30,8 @@ pub struct Cache {
     pub listening: HashSet<u16>,
     /// Tunnels deleted recently; hidden while `devtunnel list` still reports them.
     pub deleted: HashMap<String, std::time::Instant>,
+    /// The sign-in (`devtunnel user show` message) that `summaries` were listed under.
+    pub listed_as: Option<String>,
 }
 
 pub struct AppState {
@@ -545,8 +547,11 @@ impl AppState {
                 *login = None;
             }
         }
-        match (&check, &next) {
-            (auth::AuthCheck::SignedIn { provider, .. }, _) => self.remember_sign_in(*provider),
+        let account = match (&check, &next) {
+            (auth::AuthCheck::SignedIn { provider, message }, _) => {
+                self.remember_sign_in(*provider);
+                message.clone()
+            }
             // Signed in already: keep the list and report the failure as a refresh error.
             (auth::AuthCheck::Offline { message } | auth::AuthCheck::Error { message }, AuthState::SignedIn) => return Err(message.clone()),
             (_, AuthState::Offline { attempt, retry_in_secs, .. }) => {
@@ -559,13 +564,18 @@ impl AppState {
                 return Ok(());
             }
             _ => return Ok(()),
-        }
+        };
         let mut summaries = cli::list(&cli_path).await?;
-        {
+        let vanished = {
             let mut c = self.cache.lock().unwrap();
             c.deleted.retain(|_, at| at.elapsed() < Duration::from_secs(120));
             summaries.retain(|s| !c.deleted.contains_key(&s.tunnel_id));
-        }
+            if c.tunnels_loaded && c.listed_as.as_deref() == Some(account.as_str()) {
+                vanished_ids(&c.summaries, &summaries)
+            } else {
+                Vec::new()
+            }
+        };
         let mut set = tokio::task::JoinSet::new();
         for s in &summaries {
             let (p, id) = (cli_path.clone(), s.tunnel_id.clone());
@@ -582,20 +592,61 @@ impl AppState {
                 }
             }
         }
+        // A tunnel missing from the list is only forgotten once `show` confirms it's gone, so a partial or
+        // lagging list can't drop its settings.
+        let mut gone = Vec::new();
+        for id in vanished {
+            if let Err(e) = cli::show(&cli_path, &id).await
+                && is_not_found(&e)
+            {
+                gone.push(id);
+            }
+        }
         if stale() {
             return Ok(());
         }
-        let mut c = self.cache.lock().unwrap();
-        // Keep previous details for tunnels whose `show` failed transiently.
-        for s in &summaries {
-            if let (false, Some(old)) = (details.contains_key(&s.tunnel_id), c.details.get(&s.tunnel_id)) {
-                details.insert(s.tunnel_id.clone(), old.clone());
+        {
+            let mut c = self.cache.lock().unwrap();
+            // Keep previous details for tunnels whose `show` failed transiently.
+            for s in &summaries {
+                if let (false, Some(old)) = (details.contains_key(&s.tunnel_id), c.details.get(&s.tunnel_id)) {
+                    details.insert(s.tunnel_id.clone(), old.clone());
+                }
+            }
+            c.summaries = summaries;
+            c.details = details;
+            c.tunnels_loaded = true;
+            c.listed_as = Some(account);
+        }
+        self.forget_tunnels(&gone);
+        Ok(())
+    }
+
+    /// Cleans up after tunnels deleted outside Tunnel Bar: stops their connect/host processes and drops their
+    /// settings, pins and port maps.
+    fn forget_tunnels(&self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        for id in ids {
+            self.hoster.disconnect(id);
+            self.supervisor.disconnect(id);
+            self.dropped.lock().unwrap().remove(id);
+            self.auto_handled.lock().unwrap().retain(|(_, t)| t != id);
+            self.logs.push(id, "app", "Tunnel no longer exists on this account; stopped it and removed its settings");
+        }
+        {
+            let mut s = self.settings.lock().unwrap();
+            for id in ids {
+                s.tunnels.remove(id);
+                s.hosted_here.remove(id);
             }
         }
-        c.summaries = summaries;
-        c.details = details;
-        c.tunnels_loaded = true;
-        Ok(())
+        if let Err(e) = self.save_settings() {
+            self.logs.push("_app", "app", &format!("Could not save settings: {e}"));
+        }
+        self.sync_pins(None);
+        self.sync_host_maps(None);
     }
 
     /// Returns true if the set of external connections changed.
@@ -1881,6 +1932,16 @@ fn should_auto_connect(connected_here: bool, external_client: bool, hosted_here:
     !connected_here && !external_client && !hosted_here
 }
 
+/// Tunnels in the previous list that the new list no longer has.
+fn vanished_ids(before: &[TunnelSummary], now: &[TunnelSummary]) -> Vec<String> {
+    before.iter().filter(|b| !now.iter().any(|n| n.tunnel_id == b.tunnel_id)).map(|b| b.tunnel_id.clone()).collect()
+}
+
+/// `devtunnel show` failed because the tunnel doesn't exist ("Tunnel not found[ in usw3]: <id>").
+fn is_not_found(err: &str) -> bool {
+    err.to_ascii_lowercase().contains("tunnel not found")
+}
+
 /// Consecutive forwarder checks a port must be missing before the child restarts, so a check that lands
 /// while devtunnel rebinds doesn't restart a healthy connection.
 const FORWARD_MISSES_TO_RESTART: u32 = 2;
@@ -1921,6 +1982,23 @@ fn next_hosted_here(remembered: bool, live: bool, host_online: bool, admin_notic
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_tunnels_missing_from_the_new_list() {
+        let t = |id: &str| TunnelSummary { tunnel_id: id.into(), ..Default::default() };
+        let before = [t("devbox-ssh.usw3"), t("web-app.usw3"), t("api.usw3")];
+        let now = [t("api.usw3"), t("devbox-ssh.usw3"), t("new-one.usw3")];
+        assert_eq!(vanished_ids(&before, &now), vec!["web-app.usw3".to_string()]);
+        assert!(vanished_ids(&[], &now).is_empty());
+    }
+
+    #[test]
+    fn only_tunnel_not_found_confirms_a_deletion() {
+        assert!(is_not_found("Tunnel not found: devbox-ssh"));
+        assert!(is_not_found("Tunnel not found in usw3: devbox-ssh"));
+        assert!(!is_not_found("Request timed out"));
+        assert!(!is_not_found("Unauthorized tunnel access"));
+    }
 
     #[test]
     fn forwarder_restarts_after_consecutive_misses_on_the_same_child() {
